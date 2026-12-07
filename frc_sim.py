@@ -17,6 +17,7 @@ Features:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -64,6 +65,25 @@ ACTION_DIM = 5
 def wrap_angle(angle_rad: float) -> float:
     """Wrap angle to [-pi, pi]."""
     return (angle_rad + math.pi) % (2.0 * math.pi) - math.pi
+
+
+# Swerve Motor Presets (12V manufacturer specs: free_rpm, stall_torque_nm, stall_current_a, free_current_a)
+MOTOR_SPECS: Dict[str, Tuple[float, float, float, float]] = {
+    "kraken_x60_foc": (5800.0, 9.37, 483.0, 2.0),
+    "kraken_x60": (6000.0, 7.09, 366.0, 2.0),
+    "falcon_500": (6380.0, 4.69, 257.0, 1.5),
+    "neo_vortex": (6784.0, 3.60, 211.0, 3.6),
+    "neo": (5676.0, 2.60, 105.0, 1.8),
+}
+
+# Swerve Module Gear Ratio Presets: (drive_gear_ratio, steer_gear_ratio)
+MODULE_RATIOS: Dict[str, Tuple[float, float]] = {
+    "mk4i_l1": (8.14, 21.428),
+    "mk4i_l2": (6.75, 21.428),
+    "mk4i_l3": (6.12, 21.428),
+    "mk4n_l2": (5.90, 18.75),
+    "mk4n_l3": (5.36, 18.75),
+}
 
 
 def load_robot_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -128,10 +148,38 @@ def parse_static_obstacles(cfg: Dict[str, Any]) -> List[StaticObstacle]:
     return obstacles
 
 
-def parse_apriltags(cfg: Dict[str, Any]) -> List[AprilTagAnchor]:
-    """Parse AprilTag landmarks from config."""
-    tags: List[AprilTagAnchor] = []
-    for item in cfg.get("field", {}).get("apriltags", []):
+def parse_apriltags(cfg: Dict[str, Any], base_dir: Optional[str] = None) -> List[AprilTagAnchor]:
+    """
+    Parse AprilTag landmarks. If `field.apriltag_layout_file` exists locally
+    (e.g., WPILib's official 2026-rebuilt-welded.json), load all 32 official tags
+    and field dimensions from it; otherwise use `field.apriltags` from YAML.
+    """
+    field_cfg = cfg.get("field", {})
+    layout_file = field_cfg.get("apriltag_layout_file")
+    if layout_file:
+        candidates = [str(layout_file)]
+        if base_dir:
+            candidates.append(os.path.join(base_dir, str(layout_file)))
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), str(layout_file)))
+        for path in candidates:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if "field" in data:
+                    field_cfg["length_m"] = float(data["field"].get("length", field_cfg["length_m"]))
+                    field_cfg["width_m"] = float(data["field"].get("width", field_cfg["width_m"]))
+                tags: List[AprilTagAnchor] = []
+                for t in data.get("tags", []):
+                    p = t["pose"]["translation"]
+                    q = t["pose"]["rotation"]["quaternion"]
+                    qw, qx, qy, qz = float(q["W"]), float(q["X"]), float(q["Y"]), float(q["Z"])
+                    yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+                    tags.append(AprilTagAnchor(tag_id=int(t["ID"]), x=float(p["x"]), y=float(p["y"]), yaw_rad=yaw))
+                if tags:
+                    return tags
+
+    tags = []
+    for item in field_cfg.get("apriltags", []):
         tags.append(
             AprilTagAnchor(
                 tag_id=int(item["id"]),
@@ -422,29 +470,66 @@ class FRCSwerveSimEnv(gym.Env):
         self.cfg = config if config is not None else load_robot_config(config_path)
         self.fixed_task_mode = fixed_task_mode
 
-        # Field geometry
+        # Field geometry (parse_apriltags may update field length/width if official JSON exists)
         field_cfg = self.cfg["field"]
+        base_dir = os.path.dirname(os.path.abspath(config_path)) if config_path else None
+        self.apriltags = parse_apriltags(self.cfg, base_dir=base_dir)
         self.field_length = float(field_cfg["length_m"])
         self.field_width = float(field_cfg["width_m"])
         self.static_obstacles = parse_static_obstacles(self.cfg)
-        self.apriltags = parse_apriltags(self.cfg)
 
         # Robot geometry (24.55" W x 18.55" L -> front/back wide edges, +X front intake, -X rear shooter)
         robot_cfg = self.cfg["robot"]
+        frame_lx = float(robot_cfg["length_x_m"])
+        frame_wy = float(robot_cfg["width_y_m"])
         bumper = float(robot_cfg.get("bumper_thickness_m", 0.0))
-        self.length_x = float(robot_cfg["length_x_m"]) + 2.0 * bumper
-        self.width_y = float(robot_cfg["width_y_m"]) + 2.0 * bumper
+        self.length_x = frame_lx + 2.0 * bumper
+        self.width_y = frame_wy + 2.0 * bumper
         self.hx = 0.5 * self.length_x
         self.hy = 0.5 * self.width_y
         self.robot_radius_approx = math.hypot(self.hx, self.hy)
 
-        # Dynamics limits
+        # Mass, MOI, & 4-Module Swerve Hardware Physics
+        self.mass_kg = float(robot_cfg.get("mass_kg", 56.7))
+        cfg_moi = float(robot_cfg.get("moi_kg_m2", 0.0))
+        self.moi_kg_m2 = cfg_moi if cfg_moi > 0.0 else (self.mass_kg / 12.0) * (self.length_x ** 2 + self.width_y ** 2)
+        self.normal_load_per_wheel = (self.mass_kg * 9.81) * 0.25
+
+        sw_cfg = robot_cfg.get("swerve", {})
+        motor_name = str(sw_cfg.get("drive_motor", "kraken_x60_foc")).lower()
+        free_rpm, stall_torque, stall_curr, free_curr = MOTOR_SPECS.get(motor_name, MOTOR_SPECS["kraken_x60_foc"])
+        mod_name = str(sw_cfg.get("module_type", "mk4i_l3")).lower()
+        preset_drive_gr, preset_steer_gr = MODULE_RATIOS.get(mod_name, MODULE_RATIOS["mk4i_l3"])
+
+        cfg_dgr = float(sw_cfg.get("drive_gear_ratio", 0.0))
+        self.drive_gear_ratio = cfg_dgr if cfg_dgr > 0.0 else preset_drive_gr
+        self.wheel_radius = float(sw_cfg.get("wheel_radius_m", 0.0508))
+        self.stator_current_limit = float(sw_cfg.get("drive_stator_current_limit_a", 80.0))
+        self.drivetrain_eff = float(sw_cfg.get("drivetrain_efficiency", 0.90))
+        self.steer_max_vel = float(sw_cfg.get("steer_max_vel_radps", 38.0))
+        self.tire_static_cof = float(sw_cfg.get("tire_static_cof", 1.15))
+        self.wheel_kp = float(sw_cfg.get("wheel_kp_volts_per_mps", 3.8))
+
+        omega_free = free_rpm * (2.0 * math.pi / 60.0)
+        self.motor_r_ohm = 12.0 / stall_curr
+        self.motor_kt = stall_torque / stall_curr
+        self.motor_kv = omega_free / (12.0 - free_curr * self.motor_r_ohm)
+        self.max_wheel_free_speed = (omega_free / self.drive_gear_ratio) * self.wheel_radius
+
+        inset = float(sw_cfg.get("module_inset_m", 0.0667))
+        mx = max(0.10, 0.5 * frame_lx - inset)
+        my = max(0.10, 0.5 * frame_wy - inset)
+        self.mod_positions = ((mx, my), (mx, -my), (-mx, my), (-mx, -my))
+        self.mod_angles = [0.0, 0.0, 0.0, 0.0]
+        self.mod_speeds = [0.0, 0.0, 0.0, 0.0]
+
+        # Dynamics & command normalization ceilings
         self.max_vel = float(robot_cfg["max_linear_vel_mps"])
         self.max_accel = float(robot_cfg["max_linear_accel_mps2"])
         self.max_omega = float(robot_cfg["max_angular_vel_radps"])
         self.max_alpha = float(robot_cfg["max_angular_accel_radps2"])
         self.dt = float(robot_cfg["dt"])
-        self.lateral_slip_gain = float(robot_cfg.get("lateral_slip_gain", 0.08))
+        self.physics_substeps = max(1, int(robot_cfg.get("physics_substeps", 2)))
 
         # Dual Limelight settings
         ll_cfg = robot_cfg.get("limelights", {})
@@ -510,6 +595,8 @@ class FRCSwerveSimEnv(gym.Env):
         self.true_vx = 0.0
         self.true_vy = 0.0
         self.true_omega = 0.0
+        self.mod_angles = [0.0, 0.0, 0.0, 0.0]
+        self.mod_speeds = [0.0, 0.0, 0.0, 0.0]
 
         self.est_x = 2.0
         self.est_y = 4.1
@@ -605,6 +692,8 @@ class FRCSwerveSimEnv(gym.Env):
         self.true_vx = 0.0
         self.true_vy = 0.0
         self.true_omega = 0.0
+        self.mod_angles = [0.0, 0.0, 0.0, 0.0]
+        self.mod_speeds = [0.0, 0.0, 0.0, 0.0]
 
         # Initial estimated state matches start with small vision noise
         self.est_x = self.true_x + float(self._rng.normal(0.0, self.vision_noise_std * 0.5))
@@ -1068,7 +1157,130 @@ class FRCSwerveSimEnv(gym.Env):
             "vision_seen": self._last_vision_seen,
             "collision": self._last_collision,
             "defense_bots": [tuple(b) for b in self._defense_bots],
+            "module_states": list(zip(self.mod_angles, self.mod_speeds)),
         }
+
+    def _step_swerve_physics(self, cmd_vx_field: float, cmd_vy_field: float, cmd_omega: float) -> float:
+        """
+        Simulate 4-module swerve drive physics with inverse kinematics, wheel speed
+        desaturation, cosine optimization, azimuth slew rate, motor torque-speed curve
+        with stator current limits, and carpet traction circle + lateral tire scrub.
+        Returns delta-v magnitude for odometry slip modeling.
+        """
+        prev_vx = self.true_vx
+        prev_vy = self.true_vy
+        sub_dt = self.dt / self.physics_substeps
+        max_tire_force = self.normal_load_per_wheel * self.tire_static_cof * self.carpet_friction
+        max_steer_step = self.steer_max_vel * sub_dt
+        max_wheel_spd = self.max_wheel_free_speed * self.voltage_scale
+        lat_stiffness = max_tire_force / 0.12
+
+        for _ in range(self.physics_substeps):
+            cos_th = math.cos(self.true_theta)
+            sin_th = math.sin(self.true_theta)
+
+            # Target chassis velocity in robot frame
+            cmd_vx_r = cos_th * cmd_vx_field + sin_th * cmd_vy_field
+            cmd_vy_r = -sin_th * cmd_vx_field + cos_th * cmd_vy_field
+
+            # Current chassis velocity in robot frame
+            vx_r = cos_th * self.true_vx + sin_th * self.true_vy
+            vy_r = -sin_th * self.true_vx + cos_th * self.true_vy
+
+            # 1. Inverse Kinematics + Desaturation
+            t_speeds = [0.0, 0.0, 0.0, 0.0]
+            t_angles = [0.0, 0.0, 0.0, 0.0]
+            peak_spd = 0.0
+            for i in range(4):
+                rx, ry = self.mod_positions[i]
+                mvx = cmd_vx_r - cmd_omega * ry
+                mvy = cmd_vy_r + cmd_omega * rx
+                spd = math.hypot(mvx, mvy)
+                t_speeds[i] = spd
+                t_angles[i] = math.atan2(mvy, mvx) if spd > 0.03 else self.mod_angles[i]
+                if spd > peak_spd:
+                    peak_spd = spd
+
+            if peak_spd > max_wheel_spd and peak_spd > 1e-6:
+                desat = max_wheel_spd / peak_spd
+                for i in range(4):
+                    t_speeds[i] *= desat
+
+            # 2. Per-Module Steer Optimization, Motor Torque Curve, & Tire Traction Circle
+            total_fx_r = 0.0
+            total_fy_r = 0.0
+            total_tau = 0.0
+
+            for i in range(4):
+                rx, ry = self.mod_positions[i]
+                t_ang = t_angles[i]
+                t_spd = t_speeds[i]
+
+                err = wrap_angle(t_ang - self.mod_angles[i])
+                if abs(err) > 1.57079632679:
+                    t_ang = wrap_angle(t_ang + math.pi)
+                    t_spd = -t_spd
+                    err = wrap_angle(t_ang - self.mod_angles[i])
+
+                # Slew module azimuth angle
+                if abs(err) <= max_steer_step:
+                    self.mod_angles[i] = t_ang
+                    err_after = 0.0
+                else:
+                    self.mod_angles[i] = wrap_angle(self.mod_angles[i] + math.copysign(max_steer_step, err))
+                    err_after = wrap_angle(t_ang - self.mod_angles[i])
+
+                eff_t_spd = t_spd * max(0.0, math.cos(err_after))
+
+                # Actual ground velocity at module corner in robot frame
+                gvx = vx_r - self.true_omega * ry
+                gvy = vy_r + self.true_omega * rx
+                cw = math.cos(self.mod_angles[i])
+                sw = math.sin(self.mod_angles[i])
+                v_roll = gvx * cw + gvy * sw
+                v_lat = -gvx * sw + gvy * cw
+                self.mod_speeds[i] = v_roll
+
+                # DC Motor back-EMF + stator current limit -> drive force
+                omega_m = (v_roll / self.wheel_radius) * self.drive_gear_ratio
+                v_bemf = omega_m / self.motor_kv
+                v_ff = ((eff_t_spd / self.wheel_radius) * self.drive_gear_ratio) / self.motor_kv
+                v_cmd = v_ff + self.wheel_kp * (eff_t_spd - v_roll)
+                v_cmd = max(-self.battery_voltage, min(self.battery_voltage, v_cmd))
+
+                i_motor = (v_cmd - v_bemf) / self.motor_r_ohm
+                i_motor = max(-self.stator_current_limit, min(self.stator_current_limit, i_motor))
+                f_drive = (i_motor * self.motor_kt * self.drive_gear_ratio * self.drivetrain_eff) / self.wheel_radius
+
+                # Lateral tire scrub force (resists sliding perpendicular to wheel)
+                f_lat = -v_lat * lat_stiffness
+
+                # Tire traction circle limit
+                f_mag = math.hypot(f_drive, f_lat)
+                if f_mag > max_tire_force and f_mag > 1e-6:
+                    scale = max_tire_force / f_mag
+                    f_drive *= scale
+                    f_lat *= scale
+
+                # Transform module forces back to robot frame
+                fx_i = f_drive * cw - f_lat * sw
+                fy_i = f_drive * sw + f_lat * cw
+                total_fx_r += fx_i
+                total_fy_r += fy_i
+                total_tau += rx * fy_i - ry * fx_i
+
+            # 3. Integrate rigid-body chassis velocities & pose
+            vx_r = (vx_r + (total_fx_r / self.mass_kg) * sub_dt) * 0.998
+            vy_r = (vy_r + (total_fy_r / self.mass_kg) * sub_dt) * 0.998
+            self.true_omega = (self.true_omega + (total_tau / self.moi_kg_m2) * sub_dt) * 0.996
+
+            self.true_vx = cos_th * vx_r - sin_th * vy_r
+            self.true_vy = sin_th * vx_r + cos_th * vy_r
+            self.true_x += self.true_vx * sub_dt
+            self.true_y += self.true_vy * sub_dt
+            self.true_theta = wrap_angle(self.true_theta + self.true_omega * sub_dt)
+
+        return math.hypot(self.true_vx - prev_vx, self.true_vy - prev_vy)
 
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self._step_count += 1
@@ -1088,7 +1300,7 @@ class FRCSwerveSimEnv(gym.Env):
             require_has_piece_for_shoot_pass=False,
         )
 
-        # Clamp combined commanded translational velocity to physical max
+        # Clamp combined commanded translational velocity to software ceiling
         cmd_vx = decoded["vx"]
         cmd_vy = decoded["vy"]
         cmd_spd = math.hypot(cmd_vx, cmd_vy)
@@ -1099,41 +1311,8 @@ class FRCSwerveSimEnv(gym.Env):
             cmd_vy *= scale
         cmd_omega = decoded["omega"]
 
-        # Traction-circle acceleration limit
-        dvx = cmd_vx - self.true_vx
-        dvy = cmd_vy - self.true_vy
-        dv_mag = math.hypot(dvx, dvy)
-        max_dv = self.max_accel * self.carpet_friction * self.voltage_scale * self.dt
-        if dv_mag > max_dv and dv_mag > 1e-8:
-            scale = max_dv / dv_mag
-            dvx *= scale
-            dvy *= scale
-
-        self.true_vx += dvx
-        self.true_vy += dvy
-
-        # High-G cornering lateral slip perturbation
-        spd = math.hypot(self.true_vx, self.true_vy)
-        centripetal = spd * abs(self.true_omega)
-        slip_threshold = 2.5 * self.carpet_friction
-        if centripetal > slip_threshold and spd > 0.2:
-            # Lateral outward push perpendicular to velocity
-            slip_mag = self.lateral_slip_gain * (centripetal - slip_threshold) * self.dt / self.carpet_friction
-            ux = self.true_vx / spd
-            uy = self.true_vy / spd
-            sign_w = 1.0 if self.true_omega >= 0.0 else -1.0
-            self.true_vx += (-uy * sign_w) * slip_mag
-            self.true_vy += (ux * sign_w) * slip_mag
-
-        # Angular acceleration limit
-        max_dw = self.max_alpha * self.carpet_friction * self.voltage_scale * self.dt
-        dw = max(-max_dw, min(max_dw, cmd_omega - self.true_omega))
-        self.true_omega += dw
-
-        # Integrate ground-truth pose
-        self.true_x += self.true_vx * self.dt
-        self.true_y += self.true_vy * self.dt
-        self.true_theta = wrap_angle(self.true_theta + self.true_omega * self.dt)
+        # Step 4-module swerve motor & tire traction physics
+        dv_mag = self._step_swerve_physics(cmd_vx, cmd_vy, cmd_omega)
 
         # Update moving defense robots and resolve collisions
         self._step_defense_bots()

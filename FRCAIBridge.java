@@ -38,9 +38,9 @@ import java.util.function.BooleanSupplier;
  * </ul>
  */
 public class FRCAIBridge extends SubsystemBase {
-    // Field & Speed Safety Limits (match robot_config.yaml)
+    // Field & Speed Safety Limits (match robot_config.yaml — 2026 REBUILT 16.54m x 8.07m)
     public static final double FIELD_LENGTH_METERS = 16.54;
-    public static final double FIELD_WIDTH_METERS = 8.21;
+    public static final double FIELD_WIDTH_METERS = 8.07;
     public static final double MAX_LINEAR_VEL_MPS = 4.6;
     public static final double MAX_ANGULAR_VEL_RADPS = 8.5;
     public static final double HEARTBEAT_TIMEOUT_SECONDS = 0.100; // 100 ms watchdog

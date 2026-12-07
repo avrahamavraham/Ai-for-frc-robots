@@ -422,17 +422,20 @@ def run_pygame_visualizer(env: FRCSwerveSimEnv, runner: PolicyRunner, fixed_mode
             rc_px = w2p(env.true_x, env.true_y)
             pygame.draw.circle(screen, (255, 145, 20), rc_px, max(4, int(0.11 * scale)))
 
-        # 4 Swerve Module vectors
-        for wx_off, wy_off, mspd, mang in _swerve_module_states(
-            env.true_vx, env.true_vy, env.true_omega, env.true_theta, env.hx, env.hy
-        ):
+        # 4 Swerve Module vectors (using actual simulated module azimuth & wheel speeds)
+        c, s = math.cos(env.true_theta), math.sin(env.true_theta)
+        for idx, (mx_r, my_r) in enumerate(env.mod_positions):
+            wx_off = c * mx_r - s * my_r
+            wy_off = s * mx_r + c * my_r
             mx_px, my_px = w2p(env.true_x + wx_off, env.true_y + wy_off)
             pygame.draw.circle(screen, (220, 230, 245), (mx_px, my_px), 3)
-            if mspd > 0.12:
-                vec_len = min(0.45, mspd * 0.12)
+            m_ang_world = env.true_theta + env.mod_angles[idx]
+            m_spd = env.mod_speeds[idx]
+            if abs(m_spd) > 0.10:
+                vec_len = max(-0.45, min(0.45, m_spd * 0.12))
                 vx_px, vy_px = w2p(
-                    env.true_x + wx_off + vec_len * math.cos(mang),
-                    env.true_y + wy_off + vec_len * math.sin(mang),
+                    env.true_x + wx_off + vec_len * math.cos(m_ang_world),
+                    env.true_y + wy_off + vec_len * math.sin(m_ang_world),
                 )
                 pygame.draw.line(screen, (255, 230, 70), (mx_px, my_px), (vx_px, vy_px), 2)
 

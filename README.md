@@ -40,7 +40,7 @@ Target VM: Oracle Cloud Always Free `VM.Standard.A1.Flex` (`aarch64`, 4 OCPU, 24
 
 ### Initial Setup
 ```bash
-git clone <your-repo-url> AIREALFRCBOT
+git clone https://github.com/avrahamavraham/Ai-for-frc-robots.git AIREALFRCBOT
 cd AIREALFRCBOT
 chmod +x setup_ubuntu.sh
 ./setup_ubuntu.sh
