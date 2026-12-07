@@ -1,0 +1,169 @@
+# ==============================================================================
+# FRC Swerve RL & Sim-to-Real Master Configuration
+# ==============================================================================
+# Coordinate Convention:
+#   WPILib Blue-Alliance Origin ALWAYS:
+#     (0.0, 0.0) = Blue alliance right corner (facing Red alliance)
+#     +X         = Toward Red alliance wall (0.0 -> 16.54 m)
+#     +Y         = Toward Left field border   (0.0 -> 8.21 m)
+#     heading 0  = Robot front (+X) facing Red alliance wall, CCW positive (rad)
+# ==============================================================================
+
+team:
+  # Placeholder team 0000 -> 10.0.0.2 (replace with your FRC team number)
+  team_number: 0
+  # Leave empty ("") to auto-connect using team_number (10.TE.AM.2 / mDNS / USB).
+  # Override to "127.0.0.1" for WPILib Desktop Robot Simulator, or explicit IP.
+  server_ip: ""
+  sim_ip: "127.0.0.1"
+  nt_client_name: "FRC-AI-Bridge"
+  table_root: "/SmartDashboard/AI"
+  control_hz: 50
+  watchdog_timeout_ms: 100
+
+field:
+  length_m: 16.54
+  width_m: 8.21
+  # Configurable generic FRC static obstacles (circles or axis-aligned boxes).
+  # Easily edit these coordinates/radii to match your target season's field layout.
+  static_obstacles:
+    - name: "blue_stage_upper"
+      shape: "circle"
+      x: 4.85
+      y: 5.55
+      radius: 0.42
+    - name: "blue_stage_lower"
+      shape: "circle"
+      x: 4.85
+      y: 2.66
+      radius: 0.42
+    - name: "red_stage_upper"
+      shape: "circle"
+      x: 11.69
+      y: 5.55
+      radius: 0.42
+    - name: "red_stage_lower"
+      shape: "circle"
+      x: 11.69
+      y: 2.66
+      radius: 0.42
+    - name: "center_divider_north"
+      shape: "box"
+      x: 8.27
+      y: 6.45
+      half_x: 0.35
+      half_y: 0.55
+    - name: "center_divider_south"
+      shape: "box"
+      x: 8.27
+      y: 1.76
+      half_x: 0.35
+      half_y: 0.55
+
+  # Representative AprilTag anchors on field perimeter/structures for realistic
+  # Limelight MegaTag2 visibility, FOV, and occlusion modeling in frc_sim.py
+  apriltags:
+    - { id: 1,  x: 0.02,  y: 1.35, yaw_rad: 0.0 }
+    - { id: 2,  x: 0.02,  y: 4.10, yaw_rad: 0.0 }
+    - { id: 3,  x: 0.02,  y: 6.85, yaw_rad: 0.0 }
+    - { id: 4,  x: 16.52, y: 1.35, yaw_rad: 3.14159 }
+    - { id: 5,  x: 16.52, y: 4.10, yaw_rad: 3.14159 }
+    - { id: 6,  x: 16.52, y: 6.85, yaw_rad: 3.14159 }
+    - { id: 7,  x: 4.85,  y: 8.19, yaw_rad: -1.5708 }
+    - { id: 8,  x: 11.69, y: 8.19, yaw_rad: -1.5708 }
+    - { id: 9,  x: 4.85,  y: 0.02, yaw_rad: 1.5708 }
+    - { id: 10, x: 11.69, y: 0.02, yaw_rad: 1.5708 }
+
+robot:
+  # Physical dimensions from robot build:
+  # 18.55 in (front-to-back X) x 24.55 in (left-to-right width Y)
+  # Front (+X, wider side) = Intake side; Rear (-X, wider side) = Shooter side
+  length_x_m: 0.4712       # 18.55 inches along robot +X / -X axis
+  width_y_m: 0.6236        # 24.55 inches along robot +Y / -Y axis (wider face)
+  # If 18.55"x24.55" is chassis frame only, set bumper_thickness_m to ~0.0825 (3.25 in/side).
+  # Keep 0.0 if 18.55"x24.55" already represents outer dimensions.
+  bumper_thickness_m: 0.0
+  # Reference FRC bumper envelope for optional collision margin checks (0.86m max reference)
+  reference_max_bumper_m: 0.86
+
+  # Kinematic & Dynamic Swerve Limits
+  max_linear_vel_mps: 4.6
+  max_linear_accel_mps2: 6.5
+  max_angular_vel_radps: 8.5
+  max_angular_accel_radps2: 14.0
+  dt: 0.02                 # 50 Hz control timestep
+  lateral_slip_gain: 0.08  # High-G cornering lateral slip scaling
+
+  # Dual Limelight Vision Sensors (Front +X for Intake/Tags, Rear -X for Shooter/Tags)
+  limelights:
+    front:
+      offset_x_m: 0.19
+      offset_y_m: 0.0
+      yaw_rad: 0.0
+      fov_deg: 62.5
+      max_tag_range_m: 7.5
+      max_piece_range_m: 4.5
+    rear:
+      offset_x_m: -0.19
+      offset_y_m: 0.0
+      yaw_rad: 3.14159265
+      fov_deg: 62.5
+      max_tag_range_m: 7.5
+    max_angular_vel_for_megatag2_radps: 12.566  # 720 deg/s MegaTag2 rejection
+
+domain_randomization:
+  carpet_friction_min: 0.75
+  carpet_friction_max: 1.05
+  battery_voltage_min: 11.4
+  battery_voltage_max: 12.8
+  nominal_voltage: 12.0
+  vision_pose_noise_std_m: 0.025
+  gyro_heading_noise_std_rad: 0.02
+  odom_vel_noise_std_mps: 0.04
+  odom_slip_drift: 0.015
+  control_latency_steps_min: 1   # 20 ms
+  control_latency_steps_max: 3   # 60 ms
+  vision_latency_steps_min: 1
+  vision_latency_steps_max: 3
+  vision_dropout_prob: 0.08
+
+defense_robots:
+  max_count: 2
+  # Randomize active defense count per episode; 0-bot episodes ensure zero-opponent
+  # real-world deployment without an opponent tracker matches training distribution.
+  prob_zero_bots: 0.25
+  prob_one_bot: 0.35
+  prob_two_bots: 0.40
+  radius_m: 0.43
+  max_vel_mps: 3.6
+  max_accel_mps2: 4.8
+  intercept_lookahead_s: 0.55
+  sensor_range_m: 4.5
+
+safety:
+  # Multiplier in (0.0, 1.0] to cap real-robot speeds during early testing
+  practice_speed_scale: 1.0
+  max_output_vx_mps: 4.6
+  max_output_vy_mps: 4.6
+  max_output_omega_radps: 8.5
+  require_has_piece_for_shoot_pass: true
+  action_threshold: 0.25
+
+training:
+  total_timesteps: 2000000
+  n_envs: 4
+  max_episode_steps: 400   # 8.0 seconds @ 50 Hz
+  checkpoint_freq: 50000
+  eval_freq: 25000
+  eval_episodes: 20
+  seed: 42
+  policy_hidden_sizes: [256, 256]
+  learning_rate: 0.0003
+  n_steps: 2048
+  batch_size: 256
+  n_epochs: 10
+  gamma: 0.99
+  gae_lambda: 0.95
+  ent_coef: 0.005
+  clip_range: 0.2
+  onnx_export_path: "frc_policy.onnx"
